@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Switon\Pooling\Tests\Unit;
 
+use Error;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use stdClass;
@@ -14,6 +16,44 @@ use Switon\Pooling\PoolManagerInterface;
 #[AllowMockObjectsWithoutExpectations]
 class PoolGuardTest extends TestCase
 {
+    public function testGuardCannotBeClonedToReturnOneResourceTwice(): void
+    {
+        $manager = $this->createMock(PoolManagerInterface::class);
+        $manager->expects($this->once())->method('release');
+        $guard = new PoolGuard($manager, new stdClass(), new stdClass());
+
+        $this->expectException(Error::class);
+        try {
+            clone $guard;
+        } finally {
+            $guard->close();
+        }
+    }
+
+    public static function borrowedProperties(): iterable
+    {
+        yield ['parent'];
+        yield ['resource'];
+    }
+
+    #[DataProvider('borrowedProperties')]
+    public function testGuardCannotRedirectTheReturn(string $property): void
+    {
+        $manager = $this->createMock(PoolManagerInterface::class);
+        $owner = new stdClass();
+        $resource = new stdClass();
+        $manager->expects($this->once())->method('release')
+            ->with($this->identicalTo($owner), $this->identicalTo($resource), 'default', $this->isFloat());
+        $guard = new PoolGuard($manager, $owner, $resource);
+
+        $this->expectException(Error::class);
+        try {
+            $guard->$property = new stdClass();
+        } finally {
+            $guard->close();
+        }
+    }
+
     public function testConstructorSetsProperties(): void
     {
         $poolManager = $this->createMock(PoolManagerInterface::class);
