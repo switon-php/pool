@@ -23,6 +23,8 @@ use Switon\Pooling\Exception\PoolNotFoundException;
 use Switon\Pooling\PoolManager;
 use Switon\Pooling\Tests\Fixtures\{TestConnection, TestPoolOwner};
 use Switon\Pooling\Tests\TestCase;
+use Switon\Sync\Exception\WaitCancelledException;
+use Throwable;
 
 /**
  * Test cases for PoolManager class.
@@ -129,6 +131,40 @@ class PoolManagerTest extends TestCase
 
         $this->expectException(MisuseException::class);
         $guard->query('select 2');
+    }
+
+    public function testCancelledGuardWaitDoesNotReportAResourceShortage(): void
+    {
+        if (!method_exists(SwooleCoroutine::class, 'cancel')) {
+            $this->markTestSkipped('Coroutine cancellation is unavailable');
+        }
+
+        $connection = new TestConnection();
+        $this->poolManager->add($this->owner, $connection);
+        $first = $this->poolManager->guard($this->owner);
+        $enabled = Runtime::isCoroutineEnabled();
+        $failure = null;
+        try {
+            Runtime::setCoroutineEnabled(true);
+            SwooleCoroutine\run(function () use (&$failure): void {
+                $waiter = SwooleCoroutine::create(function () use (&$failure): void {
+                    try {
+                        $this->poolManager->guard($this->owner, 1.0);
+                    } catch (Throwable $e) {
+                        $failure = $e;
+                    }
+                });
+                SwooleCoroutine::cancel($waiter);
+            });
+        } finally {
+            Runtime::setCoroutineEnabled($enabled);
+            $first->close();
+        }
+
+        $this->assertInstanceOf(WaitCancelledException::class, $failure);
+        $this->assertFalse($this->eventDispatcher->hasDispatched(ResourceBusy::class));
+        $next = $this->poolManager->guard($this->owner);
+        $this->assertSame($connection, $next->resource);
     }
 
     public function testNonPositiveTimeoutFailsImmediatelyWhilePositiveTimeoutAllowsHandoff(): void
