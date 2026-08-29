@@ -23,11 +23,10 @@ class ResourceBusy implements JsonSerializable, SenderAwareInterface
 {
     /**
      * @param PoolManagerInterface<object, \Switon\Core\OwnerAwareInterface<object>> $sender Pool manager that emitted the event
-
      * @param object $owner Owner of the pooled resource
      * @param string $type Pool type
      * @param int $capacity Pool capacity
-     * @param float $timeout Acquire timeout
+     * @param float $timeout Requested timeout in seconds, or zero when omitted
      */
     public function __construct(
         public PoolManagerInterface $sender,

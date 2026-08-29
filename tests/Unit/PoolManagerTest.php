@@ -5,7 +5,11 @@ declare(strict_types=1);
 namespace Switon\Pooling\Tests\Unit;
 
 use Psr\EventDispatcher\EventDispatcherInterface;
+use RuntimeException;
+use Swoole\Coroutine as SwooleCoroutine;
+use Switon\Core\Exception\MisuseException;
 use Switon\Core\MakerInterface;
+use Switon\Core\Runtime;
 use Switon\Pooling\Event\ResourceAcquired;
 use Switon\Pooling\Event\ResourceAcquiring;
 use Switon\Pooling\Event\ResourceBusy;
@@ -39,6 +43,124 @@ class PoolManagerTest extends TestCase
     {
         parent::setUp();
         $this->owner = new TestPoolOwner();
+    }
+
+    public function testAcquiredListenerFailureLeavesTheResourceAvailable(): void
+    {
+        $failure = new RuntimeException('acquired listener failed');
+        $dispatcher = $this->createStub(EventDispatcherInterface::class);
+        $dispatcher->method('dispatch')->willReturnCallback(static function (object $event) use ($failure): object {
+            if ($event instanceof ResourceAcquired) {
+                throw $failure;
+            }
+            return $event;
+        });
+        $pool = $this->make(PoolManager::class, ['eventDispatcher' => $dispatcher]);
+        $pool->add($this->owner, new TestConnection());
+
+        try {
+            $pool->guard($this->owner);
+            $this->fail('Expected the listener failure');
+        } catch (RuntimeException $e) {
+            $this->assertSame($failure, $e);
+        }
+        $this->assertFalse($pool->isEmpty($this->owner));
+    }
+
+    public function testAcquiredListenerFailureSurvivesRefillBeforeReturn(): void
+    {
+        $failure = new RuntimeException('acquired listener failed');
+        $original = new TestConnection();
+        $replacement = new TestConnection();
+        $dispatcher = $this->createStub(EventDispatcherInterface::class);
+        $dispatcher->method('dispatch')->willReturnCallback(static function (object $event) use ($original, $replacement, $failure): object {
+            if ($event instanceof ResourceAcquired && $event->instance === $original) {
+                $event->sender->add($event->owner, $replacement, type: $event->type);
+                throw $failure;
+            }
+            return $event;
+        });
+        $pool = $this->make(PoolManager::class, ['eventDispatcher' => $dispatcher]);
+        $pool->add($this->owner, $original);
+
+        try {
+            $pool->acquire($this->owner);
+            $this->fail('Expected the listener failure');
+        } catch (RuntimeException $e) {
+            $this->assertSame($failure, $e);
+        }
+
+        $this->assertSame($replacement, $pool->acquire($this->owner));
+        $this->assertTrue($pool->isEmpty($this->owner));
+    }
+
+    public function testReturnListenerFailureCannotReturnTheSameResourceTwice(): void
+    {
+        $failure = new RuntimeException('returned listener failed');
+        $dispatcher = $this->createStub(EventDispatcherInterface::class);
+        $dispatcher->method('dispatch')->willReturnCallback(static function (object $event) use ($failure): object {
+            if ($event instanceof ResourceReturned) {
+                throw $failure;
+            }
+            return $event;
+        });
+        $pool = $this->make(PoolManager::class, ['eventDispatcher' => $dispatcher]);
+        $pool->add($this->owner, new TestConnection());
+        $guard = $pool->guard($this->owner);
+        try {
+            $guard->close();
+            $this->fail('Expected the listener failure');
+        } catch (RuntimeException $e) {
+            $this->assertSame($failure, $e);
+        }
+
+        $this->assertSame($guard->resource, $pool->acquire($this->owner));
+        unset($guard);
+        $this->assertTrue($pool->isEmpty($this->owner));
+    }
+
+    public function testClosedGuardCannotCallAResourceBorrowedAgain(): void
+    {
+        $this->poolManager->add($this->owner, new TestConnection());
+        $guard = $this->poolManager->guard($this->owner);
+        $guard->close();
+        $next = $this->poolManager->guard($this->owner);
+        $this->assertSame('Result for: select 1', $next->query('select 1'));
+
+        $this->expectException(MisuseException::class);
+        $guard->query('select 2');
+    }
+
+    public function testNonPositiveTimeoutFailsImmediatelyWhilePositiveTimeoutAllowsHandoff(): void
+    {
+        if (!extension_loaded('swoole')) {
+            $this->markTestSkipped('Coroutine support required');
+        }
+        $enabled = Runtime::isCoroutineEnabled();
+        $results = [];
+        try {
+            Runtime::setCoroutineEnabled(true);
+            SwooleCoroutine\run(function () use (&$results): void {
+                foreach ([null, 0.0, -1.0, 1.0] as $timeout) {
+                    $owner = new TestPoolOwner();
+                    $connection = new TestConnection();
+                    $this->poolManager->add($owner, $connection);
+                    $first = $this->poolManager->guard($owner);
+                    SwooleCoroutine::create(function () use ($owner, $timeout, $connection, &$results): void {
+                        try {
+                            $next = $this->poolManager->guard($owner, $timeout);
+                            $results[] = $next->resource === $connection ? 'borrowed' : 'wrong resource';
+                        } catch (BusyException) {
+                            $results[] = 'busy';
+                        }
+                    });
+                    $first->close();
+                }
+            });
+        } finally {
+            Runtime::setCoroutineEnabled($enabled);
+        }
+        $this->assertSame(['busy', 'busy', 'busy', 'borrowed'], $results);
     }
 
     /**
@@ -280,6 +402,73 @@ class PoolManagerTest extends TestCase
         $this->expectException(FullException::class);
 
         $this->poolManager->add($this->owner, $connection, 1, 'default');
+    }
+
+    public function testCreateRejectsZeroCapacity(): void
+    {
+        $this->expectException(InvalidSizeException::class);
+        $this->poolManager->create($this->owner, 0);
+    }
+
+    public function testCreateRejectsNegativeCapacity(): void
+    {
+        $this->expectException(InvalidSizeException::class);
+        $this->poolManager->create($this->owner, -1);
+    }
+
+    public function testFailedCloneLeavesNoNewPoolAndAllowsRetry(): void
+    {
+        $this->assertBatchFailsOnClone();
+        $this->assertFalse($this->poolManager->exists($this->owner));
+
+        $this->poolManager->add($this->owner, new TestConnection(), 2);
+        $first = $this->poolManager->acquire($this->owner);
+        $this->assertNotSame($first, $this->poolManager->acquire($this->owner));
+    }
+
+    public function testFailedCloneKeepsOnlyPreviouslyAddedResources(): void
+    {
+        $original = new TestConnection();
+        $this->poolManager->create($this->owner, 3);
+        $this->poolManager->add($this->owner, $original);
+
+        $this->assertBatchFailsOnClone();
+
+        $this->assertSame($original, $this->poolManager->acquire($this->owner));
+        $this->assertTrue($this->poolManager->isEmpty($this->owner));
+    }
+
+    protected function assertBatchFailsOnClone(): void
+    {
+        $sample = new class () extends TestConnection {
+            public function __clone()
+            {
+                throw new RuntimeException('clone failed');
+            }
+        };
+
+        try {
+            $this->poolManager->add($this->owner, $sample, 2);
+            $this->fail('Expected cloning to fail');
+        } catch (RuntimeException $e) {
+            $this->assertSame('clone failed', $e->getMessage());
+        }
+    }
+
+    public function testFailedMakerLeavesNoNewPool(): void
+    {
+        $failure = new RuntimeException('maker failed');
+        $maker = $this->createStub(MakerInterface::class);
+        $maker->method('make')->willThrowException($failure);
+        $pool = $this->make(PoolManager::class, ['maker' => $maker]);
+
+        try {
+            $pool->add($this->owner, [TestConnection::class], 2);
+            $this->fail('Expected the maker failure');
+        } catch (RuntimeException $e) {
+            $this->assertSame($failure, $e);
+        }
+        $this->assertFalse($pool->exists($this->owner));
     }
 
     public function testAddThrowsInvalidSizeExceptionWhenSizeIsZero(): void

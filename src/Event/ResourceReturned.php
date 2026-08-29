@@ -25,11 +25,10 @@ class ResourceReturned implements JsonSerializable, SenderAwareInterface
 {
     /**
      * @param PoolManagerInterface<object, \Switon\Core\OwnerAwareInterface<object>> $sender Pool manager that emitted the event
-
      * @param object $owner Owner of the pooled resource
      * @param object $instance Returned resource instance
      * @param string $type Pool type
-     * @param float|null $elapsed Release time in seconds
+     * @param float|null $elapsed Borrow duration in seconds, or null when the caller supplied no duration
      */
     public function __construct(
         public PoolManagerInterface $sender,

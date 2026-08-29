@@ -7,7 +7,7 @@ namespace Switon\Pooling\Exception;
 use Switon\Pooling\Exception;
 
 /**
- * Exception for invalid add() size values.
+ * Raised when pool capacity or batch size is less than one.
  *
  * @see \Switon\Pooling\Exception
  * @see \Switon\Pooling\PoolManager

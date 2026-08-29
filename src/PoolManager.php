@@ -21,6 +21,7 @@ use Switon\Pooling\Exception\PoolNotFoundException;
 use Switon\Sync\Exception\ChannelEmptyException;
 use Switon\Sync\Exception\ChannelFullException;
 use Switon\Sync\Stack;
+use Throwable;
 use WeakMap;
 
 use function is_array;
@@ -87,6 +88,13 @@ class PoolManager implements PoolManagerInterface
      */
     public function create(object $owner, int $capacity, string $type = 'default'): void
     {
+        if ($capacity < 1) {
+            InvalidSizeException::raise(
+                'Pool "{type}" capacity must be greater than 0 for {owner}, got {capacity}',
+                ['type' => $type, 'owner' => $owner::class, 'capacity' => $capacity]
+            );
+        }
+
         if (isset($this->pools[$owner][$type])) {
             PoolAlreadyExistsException::raise('Pool "{type}" already exists for {owner}, use remove() first to recreate', ['type' => $type, 'owner' => $owner::class]);
         }
@@ -107,13 +115,8 @@ class PoolManager implements PoolManagerInterface
             );
         }
 
-        if (!$this->exists($owner, $type)) {
-            $this->create($owner, $size, $type);
-        }
-
-        $stack = $this->pools[$owner][$type];
-
-        if ($stack->length() + $size > $stack->capacity()) {
+        $stack = $this->pools[$owner][$type] ?? null;
+        if ($stack !== null && $stack->length() + $size > $stack->capacity()) {
             FullException::raise(
                 'Pool "{type}" capacity exceeded: trying to add {size} to pool with {current}/{capacity} resources',
                 ['type' => $type, 'owner' => $owner::class, 'size' => $size, 'current' => $stack->length(), 'capacity' => $stack->capacity()]
@@ -124,10 +127,18 @@ class PoolManager implements PoolManagerInterface
             $sample = $this->maker->make($sample[0], $sample[1] ?? []);
         }
 
-        $stack->push($sample);
-
+        // A failed clone must not leave a partially seeded pool.
+        $batch = [$sample];
         for ($i = 1; $i < $size; $i++) {
-            $stack->push(clone $sample);
+            $batch[] = clone $sample;
+        }
+
+        if ($stack === null) {
+            $this->create($owner, $size, $type);
+            $stack = $this->pools[$owner][$type];
+        }
+        foreach ($batch as $resource) {
+            $stack->push($resource);
         }
     }
 
@@ -183,18 +194,29 @@ class PoolManager implements PoolManagerInterface
 
         $this->eventDispatcher->dispatch(new ResourceAcquiring($this, $owner, $type));
         $start_time = $this->clock->microtime();
+        $wait = $timeout !== null && $timeout > 0.0 ? $timeout : null;
         try {
-            $instance = $timeout !== null ? $stack->pop($timeout) : $stack->pop();
-        } catch (ChannelEmptyException $e) {
+            $instance = $stack->pop($wait);
+        } catch (ChannelEmptyException) {
             $instance = false;
         }
 
         if (!$instance) {
             $capacity = $stack->capacity();
-            $this->eventDispatcher->dispatch(new ResourceBusy($this, $owner, $type, $capacity, $timeout ?? 0));
-            BusyException::raise('Pool "{type}" exhausted: all {capacity} resources are in use, timeout after {timeout}s', ['type' => $type, 'owner' => $owner::class, 'capacity' => $capacity, 'timeout' => $timeout ?? 0]);
+            $this->eventDispatcher->dispatch(new ResourceBusy($this, $owner, $type, $capacity, $wait ?? 0));
+            BusyException::raise('Pool "{type}" exhausted: all {capacity} resources are in use, timeout after {timeout}s', ['type' => $type, 'owner' => $owner::class, 'capacity' => $capacity, 'timeout' => $wait ?? 0]);
         }
-        $this->eventDispatcher->dispatch(new ResourceAcquired($this, $owner, $instance, $type, $this->clock->elapsed($start_time)));
+
+        try {
+            $this->eventDispatcher->dispatch(new ResourceAcquired($this, $owner, $instance, $type, $this->clock->elapsed($start_time)));
+        } catch (Throwable $e) {
+            try {
+                $stack->push($instance);
+            } catch (ChannelFullException) {
+                // A listener refilled the pool. Preserve its exception and leave the replacement in place.
+            }
+            throw $e;
+        }
 
         return $instance;
     }

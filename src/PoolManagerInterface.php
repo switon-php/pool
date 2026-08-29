@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Switon\Pooling;
 
+use Switon\Core\Attribute\AiEntry;
 use Switon\Pooling\Exception\BusyException;
 use Switon\Pooling\Exception\FullException;
 use Switon\Pooling\Exception\InvalidSizeException;
@@ -13,27 +14,19 @@ use Switon\Pooling\Exception\PoolNotFoundException;
 /**
  * Contract for managing reusable resource pools by owner and type.
  *
- * Guidance:
- * - use <code>guard()</code> as the default borrow path and reserve explicit <code>acquire()</code>/<code>release()</code> for manual lifecycle cases
- * - omit <code>$type</code> when one owner has only one logical pool, and introduce named types only for real variants
- *
- * Use when you need:
- * - capacity-limited reuse of expensive objects
- * - explicit acquire()/release() control
- * - automatic return with guard()
- *
- * Owner selects the pool namespace.
- * Type selects a pool variant (for example, <code>default</code>, <code>readonly</code>).
+ * Each owner instance has a separate pool per type. Use add() to seed it.
+ * Borrow with guard() unless the caller needs to pair acquire() and release() manually.
  *
  * Road-signs:
- * - owner + type identify one pool
- * - single-pool callers can omit type
- * - create()/add() define capacity and seed resources; pooled resources implement {@see \Switon\Core\OwnerAwareInterface}
- * - guard() is the default borrow path
- * - acquire()/release() for explicit lifecycle
+ * - scoped borrowing / automatic return: PoolGuard
+ * - coroutine waiting / LIFO reuse: Stack
+ * - pool contention: ResourceBusy
+ * - return failures: ResourceReturnFailed
+ * - wait and hold times: ResourceAcquired / ResourceReturned
  *
  * @see \Switon\Pooling\PoolManager
  * @see \Switon\Pooling\PoolGuard
+ * @see \Switon\Sync\Stack
  * @see \Switon\Pooling\Exception
  * @see \Switon\Db\Client
  * @see \Switon\Redis\Client
@@ -47,10 +40,12 @@ use Switon\Pooling\Exception\PoolNotFoundException;
  * @template TParent of object
  * @template TResource of object&\Switon\Core\OwnerAwareInterface
  */
+#[AiEntry('pool', 'pooling', 'connection-pool', 'resource-pool')]
 interface PoolManagerInterface
 {
     /**
-     * Remove pool or specific pool type.
+     * Forget one pool or all pools for the owner. Return outstanding resources first.
+     * Removal does not wait for borrowers or invalidate their guards.
      *
      * @param object $owner Pool owner object
      * @param string|null $type Pool type to remove, null removes all types
@@ -58,12 +53,13 @@ interface PoolManagerInterface
     public function remove(object $owner, ?string $type = null): void;
 
     /**
-     * Create new connection pool with specified capacity.
+     * Create an empty pool with a fixed capacity.
      *
      * @param object $owner Pool owner object
      * @param int $capacity Maximum number of connections
      * @param string $type Pool type identifier
      *
+     * @throws InvalidSizeException If capacity is less than 1
      * @throws PoolAlreadyExistsException If pool already exists
      */
     public function create(object $owner, int $capacity, string $type = 'default'): void;
@@ -73,9 +69,11 @@ interface PoolManagerInterface
      *
      * Creates the pool automatically when it does not exist (capacity equals `$size`),
      * makes the first instance from `$sample`, then clones it for any remaining slots.
+     * Construction or cloning failure leaves the pool unchanged.
      *
-     * When capacity must be declared separately, call `create()` first, then `add()`
-     * within that fixed capacity.
+     * Seed before lending resources. The capacity check counts only idle entries,
+     * so filling borrowed slots can cause a later `release()` to fail.
+     * Call `create()` first to reserve more capacity than the initial batch.
      *
      * @param object $owner Pool owner object
      * @param TResource|array{0: class-string, 1?: array<string, mixed>} $sample Connection instance or [className, parameters]
@@ -90,8 +88,9 @@ interface PoolManagerInterface
     /**
      * Release (return) resource instance to pool.
      *
-     * Release an instance previously obtained from <code>acquire()</code> or <code>guard()</code>.
-     * Passing unrelated instances is unsupported.
+     * Pair with acquire() using the same owner and type. For guard(), close the guard instead.
+     * A `ResourceReturned` listener runs after the resource is available again.
+     * If that listener throws, retrying the return could lend the same object twice.
      *
      * @param object $owner Pool owner object
      * @param TResource $instance Resource instance to return
@@ -106,10 +105,12 @@ interface PoolManagerInterface
     /**
      * Acquire resource instance from pool.
      *
-     * For most cases, prefer <code>guard()</code> for automatic return.
+     * The caller owns the resource only after this method returns. If a
+     * `ResourceAcquired` listener throws, the manager returns the resource if space
+     * remains and propagates the original listener exception.
      *
      * @param object $owner Pool owner object
-     * @param float|null $timeout Timeout in seconds, null for blocking
+     * @param float|null $timeout Wait in seconds in a coroutine. Null or non-positive tries immediately. Outside coroutines, always immediate.
      * @param string $type Pool type identifier
      *
      * @return TResource Resource instance
@@ -122,10 +123,11 @@ interface PoolManagerInterface
     /**
      * Guard a pooled resource with automatic return.
      *
-     * Acquires a resource and wraps it in <code>PoolGuard</code> for scoped auto-release.
+     * Keep the guard alive while using its resource. Call `close()` to observe
+     * return failures. Destruction attempts the return once and suppresses errors.
      *
      * @param TParent $owner Pool owner object
-     * @param float|null $timeout Timeout in seconds, null for blocking
+     * @param float|null $timeout Wait in seconds in a coroutine. Null or non-positive tries immediately. Outside coroutines, always immediate.
      * @param string $type Pool type identifier
      *
      * @return PoolGuard<TParent, TResource> Pool guard with auto-return capability

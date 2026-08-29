@@ -23,7 +23,6 @@ class ResourceReturnFailed implements JsonSerializable, SenderAwareInterface
 {
     /**
      * @param PoolManagerInterface<object, \Switon\Core\OwnerAwareInterface<object>> $sender Pool manager that emitted the event
-
      * @param object $owner Owner of the pooled resource
      * @param object $instance Returned resource instance
      * @param string $type Pool type
