@@ -1,18 +1,15 @@
 # Pool Package {#pool-package}
-`switon/pool` manages owner-scoped pools of reusable objects with guard-based auto-return. Choose it when several callers need capacity-limited reuse of the same expensive resource (database client, Redis client, mailer, HTTP engine) and want lifecycle observability without business code repeating borrow/return rules.
+
+Use `Switon\Pooling\PoolManagerInterface` inside a client that reuses connections or other expensive objects.
+The client sets up the pool once. Each operation borrows a resource for as long as it needs it.
 
 **Key features:**
 
-- **Owner-scoped pools:** one owner object owns one pool group; pools live in a `WeakMap` keyed by owner.
-- **Type variants:** one owner can keep `default`, `readonly`, or other variants separate.
-- **Guard-first borrowing:** `guard()` is the normal borrow path; the returned `Switon\Pooling\PoolGuard` releases automatically.
-- **Manual lifecycle:** `acquire()` and `release()` stay available when one borrow must cross a longer boundary.
-- **Runtime seeding:** `add()` can create the pool when it is missing; capacity comes from that first seed.
-- **Lifecycle events:** borrow, return, busy, and return-failure paths emit events for observability.
+- Separate pools by client instance and role.
+- Borrow through a guard or pair manual acquisition with cleanup in `finally`.
+- Observe wait and hold times without instrumenting each query.
 
 ## Installation {#installation}
-
-**Requirements:** PHP 8.3+, `switon/core`, `switon/event`, `switon/sync`, `psr/event-dispatcher`
 
 ```bash
 composer require switon/pool
@@ -20,101 +17,115 @@ composer require switon/pool
 
 ## Quick Start {#quick-start}
 
-Inject `Switon\Pooling\PoolManagerInterface`, seed the pool from the owner, and borrow with `guard()`.
+This example assumes an application class `App\Resource\Connection` that implements
+`Switon\Core\OwnerAwareInterface`, accepts its owner, and opens its own connection on first use.
+Its `query()` returns materialized results that can outlive the connection.
 
 ```php
-namespace App\Service;
-
 use App\Resource\Connection;
 use Switon\Core\Attribute\Autowired;
 use Switon\Pooling\PoolManagerInterface;
 
-final class DatabaseClient
+final class ReportClient
 {
     #[Autowired] protected PoolManagerInterface $poolManager;
 
-    public function __construct(private readonly string $uri)
+    public function __construct()
     {
-        $this->poolManager->add($this, [Connection::class, ['uri' => $this->uri]], 4);
+        $this->poolManager->add($this, new Connection($this), size: 4);
     }
 
     public function query(string $sql): mixed
     {
-        $conn = $this->poolManager->guard($this, timeout: 1.0);
+        $db = $this->poolManager->guard($this, timeout: 1.0);
 
-        return $conn->query($sql);
+        return $db->query($sql);
     }
 }
 ```
 
-When the seed is `[ClassName, $parameters]`, `Switon\Core\MakerInterface` builds the first instance and the rest are `clone`d from it.
-
 ## Core Concepts {#core-concepts}
 
-### Owner And Type {#owner-and-type}
+### Which pool does a call use? {#owner-and-type}
 
-Pools are keyed by `(owner, type)`.
-
-- `owner` selects the pool group; pass the object that owns the resource lifecycle (a service, a client, the call site).
-- `type` selects a variant under one owner. Use `default` unless one owner needs more than one logical pool (for example `default` plus `readonly`).
-
-Pools are stored in a `WeakMap`, so an owner that is garbage-collected takes its pools with it.
-
-### Capacity And Seeding {#capacity}
-
-- `create($owner, $capacity, $type)` creates an empty pool with a fixed capacity.
-- `add($owner, $sample, $size, $type)` seeds the pool. When the pool does not exist yet, it is created with capacity equal to that first seed `$size`.
-- `add()` rejects sizes that would exceed the existing capacity (`FullException`).
-
-### Borrowing With `guard()` {#guard}
-
-`guard()` is the default borrow path.
+The key is the **owner object** plus a **type** string. Two instances of `ReportClient` have separate pools.
+Omit the type for `default`. To add a second pool on the same client, use the same name on both calls.
 
 ```php
-$conn   = $this->poolManager->guard($this, timeout: 1.0);
-$result = $conn->query($sql);
+$this->poolManager->add($this, $replica, size: 2, type: 'readonly');
+$db = $this->poolManager->guard($this, type: 'readonly');
 ```
 
-- `Switon\Pooling\PoolGuard` forwards method calls to the borrowed resource through `__call()`.
-- `close()` and `release()` belong to the guard itself, so they do not reach the wrapped resource. Call either to return early; otherwise destruction returns it automatically.
-- If the resource defines its own `close()` or `release()`, call them on `$guard->resource` directly.
+### How are the four resources built? {#capacity}
 
-### Manual Borrowing {#manual-borrowing}
+Capacity and batch size must both be positive. The first `add()` sets capacity to its size. The example stores the supplied object and three clones.
+With a maker definition, the manager builds one object and clones it in the same way.
+If construction or cloning fails, no part of the batch enters the pool.
+A later `add()` may grow an existing pool up to its capacity; only idle resources count toward the limit.
 
-Use `acquire()` and `release()` only when one borrowed resource must cross a longer lifecycle boundary that auto-return cannot follow.
+```php
+$this->poolManager->add($this, [Connection::class, ['owner' => $this]], size: 4);
+```
 
-Timeout rules apply to `acquire()` and `guard()`:
+Supply the owner yourself. If the resource already holds a live handle, make sure clones open independent handles.
+For individually constructed resources, call `create($owner, 4)` once and then `add()` each object separately.
 
-- `null` blocks until a resource is available
-- `0.0` fails immediately when none is free
-- a positive value waits up to that many seconds, then raises `BusyException`
+### How long can I use the connection? {#guard}
+
+Keep the `PoolGuard` alive through the last use, including iteration over a lazy result.
+Each guard represents one borrow. It cannot be cloned, and its `parent` and `resource` references are read-only.
+With a typed `PoolManagerInterface<Client, Connection>`, PHPStan checks forwarded calls
+against `Connection` and infers their return types. The guard forwards unknown methods to the resource. Its own `close()` and `release()` both return the resource early.
+Otherwise destruction attempts the return. Calling a forwarded method after close raises `Switon\Core\Exception\MisuseException`.
+
+When a library requires the concrete object, pass `$guard->resource` while retaining the guard.
+Avoid `$db = $poolManager->guard($owner)->resource`. The temporary guard can return the connection before the next line.
+
+### Will borrowing wait? {#timeout}
+
+Both `guard()` and `acquire()` raise `BusyException` if no resource becomes available.
+
+| Timeout | Coroutine mode | Synchronous mode |
+| --- | --- | --- |
+| Omitted, `null`, `0.0` or negative | Try immediately | Try immediately |
+| Positive seconds | Wait up to that duration | Try immediately |
+
+### When should I return a resource manually? {#manual-borrowing}
+
+Use `acquire()` when your code already owns the cleanup path. Return the same object once to the same owner and type.
+
+```php
+$db = $poolManager->acquire($owner, timeout: 1.0);
+try {
+    return $db->query($sql);
+} finally {
+    $poolManager->release($owner, $db);
+}
+```
 
 ### Lifecycle Events {#lifecycle-events}
 
-The pool manager emits:
+Events live in `Switon\Pooling\Event`. Filter by `owner` and `type` when several clients share a manager.
 
-- `Switon\Pooling\Event\ResourceAcquiring` — before a resource is taken
-- `Switon\Pooling\Event\ResourceAcquired` — after a successful borrow
-- `Switon\Pooling\Event\ResourceReturned` — on successful return
-- `Switon\Pooling\Event\ResourceBusy` — when timeout exhausts the pool
-- `Switon\Pooling\Event\ResourceReturnFailed` — when return fails
+| Event | What to measure |
+| --- | --- |
+| `ResourceAcquiring` | Attempts to borrow from an existing pool |
+| `ResourceAcquired` | `elapsed` seconds spent acquiring the resource |
+| `ResourceBusy` | Capacity and requested timeout when borrowing failed |
+| `ResourceReturned` | Seconds held by the guard, or `null` for manual returns without an explicit duration |
+| `ResourceReturnFailed` | Return errors grouped by `pool_full` or `pool_not_found` |
 
 ## Configuration {#configuration}
 
-The pool itself is configuration-light. Owners create and seed their own pools in code; per-owner sizes typically live in the owner's own config (for example `pool_size` on `Switon\Mail\MailerInterface`).
+The owning client chooses size and timeout in code. Pool has no separate configuration file.
 
 ## Keep in Mind {#keep-in-mind}
 
-- `size()` reports configured capacity, not idle count.
-- `isEmpty()` means nothing is immediately borrowable, not that the pool has zero objects.
-- `isEmpty()` and `size()` only work after the pool exists; check `exists()` first.
-- `add()` grows an existing pool until it reaches capacity. Use `remove()` first if you need a fresh pool.
-- Do not remove a pool while a guard still holds a resource; explicit `close()` after removal can fail. Destructor cleanup suppresses return-time errors.
+- `exists()` checks registration. On a missing pool, `size()` and `isEmpty()` throw `PoolNotFoundException`.
+- `size()` reports capacity. `isEmpty()` tells you whether anything is available right now.
+- Wait for borrowers to finish before calling `remove($owner, $type)`. Omitting the type removes all pools for that owner.
 
 ## Next {#next}
 
-- **To read short answers:** [FAQ](faq.md#pool-faq)
-- **To understand the trade-offs:** [Design Rationale](design.md#design-rationale)
-- **To pool database clients:** [DB Package](https://github.com/switon-php/db/blob/main/docs/README.md)
-- **To pool Redis clients:** [Redis Package](https://github.com/switon-php/redis/blob/main/docs/README.md)
-- **To pool outbound HTTP engines:** [HTTP Client Package](https://github.com/switon-php/http-client/blob/main/docs/README.md)
+- [Troubleshoot borrowing and returns](faq.md#pool-faq)
+- [Understand ownership and resource lifetime](design.md#design-rationale)

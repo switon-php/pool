@@ -1,36 +1,37 @@
 # Design Rationale {#design-rationale}
-`switon/pool` standardizes one borrow/return boundary for reusable resources.
+
+## Why key pools by object? {#owner-and-type}
+
+A reporting client and a billing client can use the same connection class and the same pool name.
+The client object identifies which configuration owns the connections. The type separates roles
+such as primary and replica within that client. No application-wide naming convention is needed.
+
+The manager stores owners as weak keys in a `WeakMap`. A pooled connection can still hold a strong
+reference to its owner. When retiring a client in a long-running worker, finish outstanding work
+and call `remove($owner)` to drop its pools explicitly.
+
+## Why keep a guard beside the resource? {#guard-first-lifecycle}
+
+A query can finish before its caller consumes the last row. The caller chooses that boundary by
+keeping the guard until iteration finishes. A function returning a fully materialized array can
+let its local guard go as soon as the function returns.
+
+A guard attempts return once. Explicit `close()` exposes return errors. Destruction suppresses them.
+The raw object remains accessible for typed APIs, so the caller must stop using it after return.
+
+## Why seed the pool up front? {#runtime-seeding}
+
+The client knows how to build independent resources. The pool only stores and lends them.
+An empty pool may already have every resource in use. Creating more on demand would let a burst
+of requests exceed the client's intended connection budget.
+
+## Where do events fit? {#observability}
+
+If a `ResourceAcquired` listener throws, the manager tries to return the resource and propagates
+the original exception. If the pool has already filled up, the replacement stays in the pool.
+By the time `ResourceReturned` runs, another caller may already have borrowed it. Retrying the return
+could lend the same connection twice.
 
 ## See also {#see-also}
 
-- [Pool Package](README.md) — usage, concepts, and boundaries
-- [FAQ](faq.md#pool-faq) — short answers and troubleshooting
-
-## Core Problem {#core-problem}
-
-Reuse is easy to say and easy to get wrong.
-
-- ownership drifts into global names
-- borrow and return code leaks across exception paths
-- application code repeats lifecycle rules
-- observability ends up mixed into business logic
-
-## Owner And Type {#owner-and-type}
-
-Pools are keyed by `(owner, type)`.
-
-That keeps one owner isolated from another and lets one owner keep separate pool variants when needed. Storing pools in a `WeakMap` ties pool lifetime to owner lifetime, so retired owners do not leak pools.
-
-## Guard-First Lifecycle {#guard-first-lifecycle}
-
-`guard()` is the normal borrow path. `acquire()` and `release()` stay available for explicit lifecycle control.
-
-That trade-off keeps the common path short while still supporting manual handoff when a borrowed resource must cross a longer lifecycle boundary.
-
-## Runtime Seeding {#runtime-seeding}
-
-`add()` can create the pool when it does not exist yet. That keeps bootstrap code simple for applications that seed pools from a service constructor or setup path.
-
-## Observability {#observability}
-
-Borrow, return, busy, and return-failure events keep lifecycle visibility outside application logic.
+Read the [usage guide](README.md#quick-start) and [FAQ](faq.md#pool-faq).

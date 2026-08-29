@@ -2,16 +2,14 @@
 
 [![Pool CI](https://img.shields.io/github/actions/workflow/status/switon-php/pool/ci.yml?branch=main&label=Pool%20CI)](https://github.com/switon-php/pool/actions/workflows/ci.yml) [![PHP 8.3+](https://img.shields.io/badge/PHP-8.3%2B-777BB4)](https://www.php.net/)
 
-Switon's resource pool manager for pooling resources by owner and type, guard-based auto-return, and pool lifecycle
-events.
+Two database clients can both call their pool `readonly` without sharing a single connection.
+Switon Pool uses the client object and the pool type to choose where to borrow and where to return.
 
 ## Highlights
 
-- **Owner-scoped pools:** each owner gets its own pool space.
-- **Multiple pool types:** one owner can keep separate variants such as `default` and `readonly`.
-- **Scoped borrowing:** `PoolGuard` returns resources automatically when it goes out of scope.
-- **Capacity control:** pool size, timeout, and busy conditions are handled explicitly.
-- **Observable lifecycle:** resource acquiring, returning, and busy states can be observed.
+- Use one client object for multiple roles such as primary and replica.
+- Return a connection automatically on function exit or explicitly before slower work.
+- Measure how long callers wait and how long they keep a resource separately.
 
 ## Installation
 
@@ -21,37 +19,31 @@ composer require switon/pool
 
 ## Quick Start
 
+With an injected pool manager and one owner-aware connection, borrow the only connection
+and see when it becomes available again.
+
 ```php
-use Switon\Core\Attribute\Autowired;
+use Switon\Core\OwnerAwareInterface;
 use Switon\Pooling\PoolManagerInterface;
 
-final class DatabaseClient
+function demo(PoolManagerInterface $poolManager, OwnerAwareInterface $connection): void
 {
-    public function query(string $sql): array
-    {
-        return [];
-    }
-}
+    $owner = $connection->getOwner();
+    $poolManager->add($owner, $connection, type: 'readonly');
 
-final class ReportService
-{
-    #[Autowired] protected PoolManagerInterface $poolManager;
+    $guard = $poolManager->guard($owner, type: 'readonly');
+    var_dump($poolManager->isEmpty($owner, 'readonly')); // true
 
-    public function __construct()
-    {
-        $this->poolManager->add($this, new DatabaseClient(), 4);
-    }
-
-    public function load(): array
-    {
-        $db = $this->poolManager->guard($this, timeout: 1.0);
-
-        return $db->query('SELECT * FROM reports');
-    }
+    $guard->close();
+    var_dump($poolManager->isEmpty($owner, 'readonly')); // false
 }
 ```
 
-Docs: https://github.com/switon-php/pool/blob/main/docs/README.md
+## Documentation
+
+- [Usage guide](docs/README.md) — How do I seed four connections and set a timeout?
+- [Design rationale](docs/design.md) — Why keep the guard alive while reading rows?
+- [FAQ](docs/faq.md) — Why is the pool busy even when its size looks right?
 
 ## License
 

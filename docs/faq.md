@@ -1,50 +1,34 @@
 # Pool FAQ {#pool-faq}
-Short answers for setup, borrowing, and pool state.
 
-> **Prerequisites:** [Pool Package](README.md)
+## Borrowing {#borrowing}
 
-## Getting Started {#getting-started}
+### Why am I getting `BusyException` with a pool size of four? {#busy-exception}
 
-### Do I need a config file for Pool? {#config-file}
+`size()` is total capacity, including borrowed resources, so a pool of four is busy when all
+four are borrowed. Check that the pool was seeded and that callers release guards before
+unrelated work. Compare `ResourceAcquired::$elapsed` (wait time) with
+`ResourceReturned::$elapsed` (hold time). A slow query or a guard kept in a service property
+can keep other callers waiting. See [timeout behavior](README.md#timeout).
 
-No. Pool is configuration-light; owners call `create()` or `add()` in code.
+### Why is the same connection in use twice? {#guard-return}
 
-### What do `owner` and `type` mean? {#owner-type}
+Keep the guard in a local variable. Extracting only `->resource` from a temporary guard can
+return the connection immediately. If distinct objects share one underlying socket, check
+how the resource handles [cloning](README.md#capacity).
 
-`owner` selects the pool group. `type` selects a variant under that owner. See [Owner And Type](README.md#owner-and-type).
+## Returning and replacing resources {#returns}
 
-### What does `guard()` return? {#guard-return}
+### Why does returning a connection raise `FullException`? {#size-meaning}
 
-`Switon\Pooling\PoolGuard`. It forwards method calls to the borrowed resource and releases it back to the pool when destroyed.
-
-### When should I use `guard()` instead of `acquire()` and `release()`? {#guard-vs-manual}
-
-Use `guard()` by default. Use manual `acquire()` and `release()` only when the borrowed object must cross a longer lifecycle boundary that auto-return cannot follow.
-
-## State {#state}
-
-### What does `size()` return? {#size-meaning}
-
-Configured capacity, not idle count.
-
-### What happens if I call `add()` before `create()`? {#add-before-create}
-
-The pool is created automatically and uses that first `add()` size as capacity.
-
-### What happens if I remove a pool while a guard still exists? {#remove-while-borrowed}
-
-Explicit `close()` can raise `PoolNotFoundException` after removal. Destructor cleanup suppresses return-time errors, so the pool may simply disappear when the owner is collected.
-
-## Troubleshooting {#troubleshooting}
-
-### Why did borrowing fail with `BusyException`? {#busy-exception}
-
-Usually the pool is undersized, guards are held too long, or the timeout is too short.
+Check for a manual `release()` alongside a guard, or an `add()` while connections were borrowed.
+Both can fill a slot needed by a returning borrower. Pick [one return path](README.md#manual-borrowing).
 
 ### Why does `isEmpty()` throw? {#isempty-throws}
 
-It throws `PoolNotFoundException` when the pool does not exist yet. Use `exists()` first.
+The owner and type have no registered pool. Check `exists($owner, $type)` and confirm that setup
+and borrowing use the same client instance.
 
-### Why does a pool disappear on its own? {#weakmap-owner}
+### Can I replace a pool while a guard is open? {#remove-while-borrowed}
 
-Pools are owned through a `WeakMap`, so when the owner object is garbage-collected the pool group goes with it.
+Finish the borrow first. After removal, explicit `close()` can raise `PoolNotFoundException`.
+If you recreate the pool under the same key, an old connection can be returned to the new pool.
