@@ -12,7 +12,7 @@ use Switon\Pooling\Exception\PoolAlreadyExistsException;
 use Switon\Pooling\Exception\PoolNotFoundException;
 
 /**
- * Contract for managing reusable resource pools by owner and type.
+ * Object pools for reusable resources, grouped by owner and type.
  *
  * Each owner instance has a separate pool per type. Use add() to seed it.
  * Borrow with guard() unless the caller needs to pair acquire() and release() manually.
