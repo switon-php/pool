@@ -89,7 +89,7 @@ class PoolGuard
     }
 
     /**
-     * Automatically returns the resource to the pool when the guard is destroyed.
+     * Suppress release failures during destruction. Call `close()` explicitly to observe them.
      */
     public function __destruct()
     {

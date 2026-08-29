@@ -160,7 +160,7 @@ interface PoolManagerInterface
     public function exists(object $owner, string $type = 'default'): bool;
 
     /**
-     * Get pool capacity.
+     * Return the configured capacity regardless of how many resources are available.
      *
      * @param object $owner Pool owner object
      * @param string $type Pool type identifier
