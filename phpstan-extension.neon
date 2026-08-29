@@ -1,5 +1,2 @@
-services:
-    -
-        class: Switon\Pooling\PhpStan\PoolGuardMethodsClassReflectionExtension
-        tags:
-            - phpstan.broker.methodsClassReflectionExtension
+# Older Composer installations still include this file. PoolGuard uses @mixin.
+services: []

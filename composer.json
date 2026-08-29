@@ -54,11 +54,6 @@
         "test": "@php vendor/bin/phpunit --configuration tests/phpunit.xml.dist --testsuite=all --display-deprecations --display-phpunit-notices"
     },
     "extra": {
-        "phpstan": {
-            "includes": [
-                "phpstan-extension.neon"
-            ]
-        },
         "branch-alias": {
             "dev-dev": "1.0.x-dev"
         }
